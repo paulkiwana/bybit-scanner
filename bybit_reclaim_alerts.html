@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bybit Reclaim Alerts</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--text:#14181f;--muted:#667085;--line:#e3e6ea;--accent:#0b7a4b;--accentText:#fff;--warn:#b54708}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1318;--card:#171c23;--text:#e8ebef;--muted:#8b95a3;--line:#262d36;--accent:#2ec27e;--accentText:#08130d;--warn:#f0a35c}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:16px;max-width:760px;margin-inline:auto}
+h1{font-size:20px;margin:0 0 4px}
+p.sub{margin:0 0 14px;color:var(--muted);font-size:13px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:12px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+button{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--text);padding:9px 14px;border-radius:8px;cursor:pointer}
+button.primary{background:var(--accent);color:var(--accentText);border-color:var(--accent);font-weight:600}
+input{font:inherit;border:1px solid var(--line);background:var(--bg);color:var(--text);padding:9px 10px;border-radius:8px;min-width:0}
+input.grow{flex:1 1 160px}
+label{font-size:12px;color:var(--muted);display:block;margin-bottom:4px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin-top:12px}
+.stat{background:var(--bg);border-radius:8px;padding:8px 10px}
+.stat b{display:block;font-size:17px}
+.stat span{font-size:12px;color:var(--muted)}
+#status{margin-top:10px;font-size:13px;color:var(--muted)}
+.alert{border-top:1px solid var(--line);padding:10px 0}
+.alert:first-child{border-top:0}
+.alert .top{display:flex;justify-content:space-between;gap:8px;align-items:baseline}
+.alert a{color:var(--text);font-weight:600;text-decoration:none}
+.tag{font-size:11px;padding:2px 7px;border-radius:99px;background:var(--bg);border:1px solid var(--line);color:var(--muted);white-space:nowrap}
+.tag.W{color:var(--accent)}.tag.M{color:var(--warn)}
+.alert .meta{font-size:13px;color:var(--muted);margin-top:2px}
+.empty{color:var(--muted);font-size:13px}
+</style>
+</head>
+<body>
+<h1>Bybit Reclaim Alerts</h1>
+<p class="sub">USDT perpetuals · price above the open of a previous bearish weekly or monthly candle</p>
+
+<div class="card">
+  <div class="row">
+    <button id="toggle" class="primary">Start scanning</button>
+    <button id="notifBtn">Enable notifications</button>
+    <button id="resetBtn">Reset baseline</button>
+  </div>
+  <div class="row" style="margin-top:12px">
+    <div class="grow" style="flex:1 1 200px">
+      <label for="ntfy">ntfy topic (optional, for phone push)</label>
+      <input id="ntfy" class="grow" style="width:100%" placeholder="e.g. paul-bybit-alerts">
+    </div>
+    <div style="width:130px">
+      <label for="minTo">Min 24h turnover ($)</label>
+      <input id="minTo" type="number" value="1000000" style="width:100%">
+    </div>
+  </div>
+  <div class="stats">
+    <div class="stat"><b id="sSym">–</b><span>symbols tracked</span></div>
+    <div class="stat"><b id="sScan">–</b><span>last scan</span></div>
+    <div class="stat"><b id="sLvl">–</b><span>levels updated</span></div>
+    <div class="stat"><b id="sAlerts">0</b><span>alerts this session</span></div>
+  </div>
+  <div id="status">Idle. The first scan only records what is already above its level, so you won’t get a flood of alerts.</div>
+</div>
+
+<div class="card">
+  <div id="log"><div class="empty">No alerts yet.</div></div>
+</div>
+
+<div class="card" style="font-size:13px;color:var(--muted)">
+  <b style="color:var(--text)">Rules.</b> Weekly: price crosses the level, or 2 full 1H / 2 full 4H candles close above it. Monthly: price crosses the level, or 1 / 2 full daily candles close above it. Each stage alerts once per coin and level. Keep this tab open while scanning.
+</div>
+
+<script>
+"use strict";
+const BASE = "https://api.bybit.com";
+const SCAN_MS = 60000, LEVEL_REFRESH_MS = 3600000;
+const WEEKLY_LOOKBACK = 4, MONTHLY_LOOKBACK = 3;
+const STATE_KEY = "bybit_reclaim_state_v1", TOPIC_KEY = "bybit_reclaim_ntfy";
+
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const fmt = x => String(Number(x.toPrecision(6)));
+
+let running = false, timer = null, state = new Set(), baseline = true;
+let symbols = [], levels = {}, lastLevels = 0, sessionAlerts = 0, busy = false;
+
+function loadState() {
+  try {
+    const raw = localStorage.getItem(STATE_KEY);
+    if (raw) { state = new Set(JSON.parse(raw)); baseline = false; }
+  } catch (e) {}
+  try { $("ntfy").value = localStorage.getItem(TOPIC_KEY) || ""; } catch (e) {}
+}
+function saveState() {
+  try { localStorage.setItem(STATE_KEY, JSON.stringify([...state])); } catch (e) {}
+}
+
+async function api(path, params, tries = 4) {
+  const qs = new URLSearchParams(params).toString();
+  for (let i = 0; i < tries; i++) {
+    try {
+      const r = await fetch(BASE + path + "?" + qs);
+      const d = await r.json();
+      if (d.retCode === 0) return d.result;
+      if (d.retCode === 10006) { await sleep(2000 + i * 2000); continue; }
+      throw new Error(d.retMsg);
+    } catch (e) {
+      if (i === tries - 1) throw e;
+      await sleep(1000 * (i + 1));
+    }
+  }
+}
+
+async function pool(items, n, fn) {
+  let i = 0;
+  await Promise.all(Array.from({ length: n }, async () => {
+    while (i < items.length) { const item = items[i++]; await fn(item); await sleep(80); }
+  }));
+}
+
+async function getSymbols() {
+  const out = []; let cursor = "";
+  do {
+    const p = { category: "linear", limit: 1000 };
+    if (cursor) p.cursor = cursor;
+    const res = await api("/v5/market/instruments-info", p);
+    for (const it of res.list)
+      if (it.status === "Trading" && it.quoteCoin === "USDT" && it.contractType === "LinearPerpetual")
+        out.push(it.symbol);
+    cursor = res.nextPageCursor;
+  } while (cursor);
+  return out;
+}
+
+async function getPrices() {
+  const min = Number($("minTo").value) || 0;
+  const res = await api("/v5/market/tickers", { category: "linear" });
+  const m = {};
+  for (const t of res.list) if (Number(t.turnover24h || 0) >= min) m[t.symbol] = Number(t.lastPrice);
+  return m;
+}
+
+// newest first: index 0 = forming candle, 1.. = closed candles
+async function klines(symbol, interval, limit) {
+  const res = await api("/v5/market/kline", { category: "linear", symbol, interval, limit });
+  return res.list.map(k => ({ t: +k[0], o: +k[1], c: +k[4] }));
+}
+
+async function bearishOpen(symbol, interval, lookback) {
+  const ks = await klines(symbol, interval, lookback + 1);
+  for (const k of ks.slice(1, lookback + 1)) if (k.c < k.o) return k.o;
+  return null;
+}
+
+async function refreshLevels() {
+  symbols = await getSymbols();
+  const out = {}; let done = 0;
+  await pool(symbols, 6, async s => {
+    try {
+      const w = await bearishOpen(s, "W", WEEKLY_LOOKBACK);
+      const m = await bearishOpen(s, "M", MONTHLY_LOOKBACK);
+      out[s] = { W: w, M: m };
+    } catch (e) {}
+    done++;
+    if (done % 25 === 0) setStatus(`Refreshing levels… ${done}/${symbols.length}`);
+  });
+  levels = out; lastLevels = Date.now();
+  $("sSym").textContent = Object.keys(levels).length;
+  $("sLvl").textContent = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+async function closedAbove(cache, sym, tf, level, n) {
+  const key = sym + "|" + tf;
+  if (!cache[key]) cache[key] = await klines(sym, tf, 3);
+  const closes = cache[key].slice(1, n + 1).map(k => k.c);
+  return closes.length === n && closes.every(c => c > level);
+}
+
+async function scan() {
+  const prices = await getPrices();
+  const cache = {}, jobs = [];
+  for (const [sym, lv] of Object.entries(levels)) {
+    const price = prices[sym];
+    if (price == null) continue;
+    if (lv.W && price > lv.W) jobs.push(
+      [sym, "W", lv.W, "CROSS", null, 0, price], [sym, "W", lv.W, "2×1H", "60", 2, price], [sym, "W", lv.W, "2×4H", "240", 2, price]);
+    if (lv.M && price > lv.M) jobs.push(
+      [sym, "M", lv.M, "CROSS", null, 0, price], [sym, "M", lv.M, "1×D", "D", 1, price], [sym, "M", lv.M, "2×D", "D", 2, price]);
+  }
+  const todo = jobs.filter(j => !state.has(`${j[0]}|${j[1]}|${fmt(j[2])}|${j[3]}`));
+  await pool(todo, 6, async ([sym, kind, level, stage, tf, n, price]) => {
+    const key = `${sym}|${kind}|${fmt(level)}|${stage}`;
+    let ok = true;
+    try { if (tf) ok = await closedAbove(cache, sym, tf, level, n); } catch (e) { return; }
+    if (!ok || state.has(key)) return;
+    state.add(key);
+    if (!baseline) fire(sym, kind, level, stage, price);
+  });
+  saveState();
+}
+
+function fire(sym, kind, level, stage, price) {
+  const name = kind === "W" ? "Weekly" : "Monthly";
+  const what = stage === "CROSS" ? "price crossed above" : `${stage.replace("×", " × ")} candle closes above`;
+  const pct = (price / level - 1) * 100;
+  const title = `${sym} · ${name} reclaim`;
+  const body = `${what} ${fmt(level)} · now ${fmt(price)} (+${pct.toFixed(2)}%)`;
+  sessionAlerts++; $("sAlerts").textContent = sessionAlerts;
+  addLog(sym, kind, stage, body);
+  beep();
+  try { if ("Notification" in window && Notification.permission === "granted") new Notification(title, { body }); } catch (e) {}
+  const topic = $("ntfy").value.trim();
+  if (topic) fetch("https://ntfy.sh/" + encodeURIComponent(topic), {
+    method: "POST", body: body + "\nhttps://www.bybit.com/trade/usdt/" + sym, headers: { Title: title }
+  }).catch(() => {});
+}
+
+function addLog(sym, kind, stage, body) {
+  const log = $("log");
+  if (log.querySelector(".empty")) log.innerHTML = "";
+  const d = document.createElement("div"); d.className = "alert";
+  const top = document.createElement("div"); top.className = "top";
+  const a = document.createElement("a");
+  a.href = "https://www.bybit.com/trade/usdt/" + sym; a.target = "_blank"; a.rel = "noopener"; a.textContent = sym;
+  const tag = document.createElement("span"); tag.className = "tag " + kind;
+  tag.textContent = (kind === "W" ? "Weekly" : "Monthly") + " · " + (stage === "CROSS" ? "cross" : stage);
+  top.append(a, tag);
+  const meta = document.createElement("div"); meta.className = "meta";
+  meta.textContent = new Date().toLocaleTimeString() + " — " + body;
+  d.append(top, meta);
+  log.prepend(d);
+}
+
+function beep() {
+  try {
+    const c = new (window.AudioContext || window.webkitAudioContext)();
+    const o = c.createOscillator(), g = c.createGain();
+    o.connect(g); g.connect(c.destination); o.frequency.value = 880; g.gain.value = 0.08;
+    o.start(); o.stop(c.currentTime + 0.25);
+  } catch (e) {}
+}
+
+function setStatus(t) { $("status").textContent = t; }
+
+async function tick() {
+  if (!running || busy) return;
+  busy = true;
+  try {
+    if (Date.now() - lastLevels > LEVEL_REFRESH_MS) await refreshLevels();
+    setStatus("Scanning…");
+    await scan();
+    $("sScan").textContent = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    if (baseline) { baseline = false; setStatus("Baseline saved. Alerts are live from now on."); }
+    else setStatus("Watching. Next scan in about a minute.");
+  } catch (e) {
+    setStatus("Error: " + e.message + " (will retry)");
+  }
+  busy = false;
+}
+
+function start() {
+  running = true; $("toggle").textContent = "Stop scanning";
+  try { localStorage.setItem(TOPIC_KEY, $("ntfy").value.trim()); } catch (e) {}
+  tick(); timer = setInterval(tick, SCAN_MS);
+}
+function stop() {
+  running = false; clearInterval(timer); $("toggle").textContent = "Start scanning"; setStatus("Stopped.");
+}
+
+$("toggle").onclick = () => running ? stop() : start();
+$("notifBtn").onclick = async () => {
+  if (!("Notification" in window)) { setStatus("This browser doesn’t support notifications. Use the ntfy topic instead."); return; }
+  const p = await Notification.requestPermission();
+  setStatus(p === "granted" ? "Notifications enabled." : "Notifications blocked. Use the ntfy topic instead.");
+};
+$("resetBtn").onclick = () => {
+  state = new Set(); baseline = true;
+  try { localStorage.removeItem(STATE_KEY); } catch (e) {}
+  setStatus("Baseline cleared. The next scan will record current conditions silently.");
+};
+
+loadState();
+</script>
+</body>
+</html>
